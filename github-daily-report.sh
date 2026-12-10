@@ -55,7 +55,7 @@ LOGIN="$(gh api user --jq .login)"
 #
 # 2. DETAIL_FROM / DETAIL_TO
 #
-#    Used when retrieving actual commits from the REST API.
+#    Used for REST commit details, creation searches and comment filtering.
 #
 #    GitHub uses timezone information from the original Git commit timestamp
 #    when assigning a commit to a contribution day.
@@ -95,6 +95,10 @@ DETAIL_TO="$(
   date -u -d "$DETAIL_TO_LOCAL" +'%Y-%m-%dT%H:%M:%SZ'
 )"
 
+# GitHub search ranges include both endpoints.
+CREATED_TO="$(date -u -d "$DETAIL_TO_LOCAL -1 second" +'%Y-%m-%dT%H:%M:%SZ')"
+CREATED_RANGE="${DETAIL_FROM}..${CREATED_TO}"
+
 # ---------------------------------------------------------------------------
 # GraphQL: profile contributions
 # ---------------------------------------------------------------------------
@@ -106,9 +110,7 @@ query($from: DateTime!, $to: DateTime!) {
 
     contributionsCollection(from: $from, to: $to) {
       totalCommitContributions
-      totalPullRequestContributions
       totalPullRequestReviewContributions
-      totalIssueContributions
 
       commitContributionsByRepository(maxRepositories: 100) {
         repository {
@@ -135,22 +137,6 @@ query($from: DateTime!, $to: DateTime!) {
         }
       }
 
-      pullRequestContributions(first: 100) {
-        nodes {
-          occurredAt
-
-          pullRequest {
-            number
-            title
-            url
-
-            repository {
-              nameWithOwner
-            }
-          }
-        }
-      }
-
       pullRequestReviewContributions(first: 100) {
         nodes {
           occurredAt
@@ -173,22 +159,6 @@ query($from: DateTime!, $to: DateTime!) {
             state
             submittedAt
             url
-          }
-        }
-      }
-
-      issueContributions(first: 100) {
-        nodes {
-          occurredAt
-
-          issue {
-            number
-            title
-            url
-
-            repository {
-              nameWithOwner
-            }
           }
         }
       }
@@ -407,9 +377,13 @@ fi
 printf '## Pull requests created\n\n'
 
 PR_CREATED="$(
-  jq \
-    '.data.viewer.contributionsCollection.pullRequestContributions.nodes' \
-    <<<"$DATA"
+  gh search prs \
+    --author "$LOGIN" \
+    --created "$CREATED_RANGE" \
+    --sort created \
+    --order asc \
+    --limit 1000 \
+    --json repository,number,title,url
 )"
 
 if [[ "$(jq 'length' <<<"$PR_CREATED")" -eq 0 ]]; then
@@ -420,7 +394,7 @@ else
 
   jq -r '
     .[]
-    | "- \(.pullRequest.repository.nameWithOwner)#\(.pullRequest.number) — \(.pullRequest.title)\n  \(.pullRequest.url)"
+    | "- \(.repository.nameWithOwner)#\(.number) — \(.title)\n  \(.url)"
   ' <<<"$PR_CREATED"
 
   printf '\n'
@@ -492,9 +466,13 @@ fi
 printf '## Issues created\n\n'
 
 ISSUES_CREATED="$(
-  jq \
-    '.data.viewer.contributionsCollection.issueContributions.nodes' \
-    <<<"$DATA"
+  gh search issues \
+    --author "$LOGIN" \
+    --created "$CREATED_RANGE" \
+    --sort created \
+    --order asc \
+    --limit 1000 \
+    --json repository,number,title,url
 )"
 
 if [[ "$(jq 'length' <<<"$ISSUES_CREATED")" -eq 0 ]]; then
@@ -505,7 +483,7 @@ else
 
   jq -r '
     .[]
-    | "- \(.issue.repository.nameWithOwner)#\(.issue.number) — \(.issue.title)\n  \(.issue.url)"
+    | "- \(.repository.nameWithOwner)#\(.number) — \(.title)\n  \(.url)"
   ' <<<"$ISSUES_CREATED"
 
   printf '\n'
@@ -610,11 +588,7 @@ printf -- '- Commits: %s\n' \
   )"
 
 printf -- '- PRs created: %s\n' \
-  "$(
-    jq -r \
-      '.data.viewer.contributionsCollection.totalPullRequestContributions' \
-      <<<"$DATA"
-  )"
+  "$(jq 'length' <<<"$PR_CREATED")"
 
 printf -- '- PR reviews: %s\n' \
   "$(
@@ -627,11 +601,7 @@ printf -- '- PRs merged (authored by me): %s\n' \
   "$(jq 'length' <<<"$MERGED_PRS")"
 
 printf -- '- Issues created: %s\n' \
-  "$(
-    jq -r \
-      '.data.viewer.contributionsCollection.totalIssueContributions' \
-      <<<"$DATA"
-  )"
+  "$(jq 'length' <<<"$ISSUES_CREATED")"
 
 printf -- '- Issues closed (authored by me): %s\n' \
   "$(jq 'length' <<<"$CLOSED_ISSUES")"
