@@ -13,7 +13,6 @@ set -euo pipefail
 # Private repositories require an authenticated gh token with access to them.
 #
 # For classic PATs, "repo" is normally sufficient.
-# contributionsCollection also needs read:user for private contributions.
 
 DAY="${1:-$(date +%F)}"
 
@@ -55,7 +54,7 @@ LOGIN="$(gh api user --jq .login)"
 #
 # 2. DETAIL_FROM / DETAIL_TO
 #
-#    Used for REST commit details, creation searches and comment filtering.
+#    Used for commit searches and details, creation searches and comment filtering.
 #
 #    GitHub uses timezone information from the original Git commit timestamp
 #    when assigning a commit to a contribution day.
@@ -96,8 +95,8 @@ DETAIL_TO="$(
 )"
 
 # GitHub search ranges include both endpoints.
-CREATED_TO="$(date -u -d "$DETAIL_TO_LOCAL -1 second" +'%Y-%m-%dT%H:%M:%SZ')"
-CREATED_RANGE="${DETAIL_FROM}..${CREATED_TO}"
+DETAIL_LAST="$(date -u -d "$DETAIL_TO_LOCAL -1 second" +'%Y-%m-%dT%H:%M:%SZ')"
+DETAIL_RANGE="${DETAIL_FROM}..${DETAIL_LAST}"
 
 # ---------------------------------------------------------------------------
 # GraphQL: profile contributions
@@ -109,7 +108,6 @@ query($from: DateTime!, $to: DateTime!) {
     login
 
     contributionsCollection(from: $from, to: $to) {
-      totalCommitContributions
       totalPullRequestReviewContributions
 
       commitContributionsByRepository(maxRepositories: 100) {
@@ -123,16 +121,6 @@ query($from: DateTime!, $to: DateTime!) {
 
           ghPages: ref(qualifiedName: "refs/heads/gh-pages") {
             name
-          }
-        }
-
-        url
-
-        contributions(first: 100) {
-          nodes {
-            occurredAt
-            commitCount
-            url
           }
         }
       }
@@ -209,165 +197,82 @@ printf '# GitHub report — %s — @%s\n\n' "$DAY" "$LOGIN"
 # ===========================================================================
 # Commits
 # ===========================================================================
-#
-# GraphQL is the source of truth for the contribution count.
-#
-# REST is only used to resolve:
-#   - SHA
-#   - title
-#   - URL
-#
-# The REST date range uses the LOCAL day converted to UTC.
-# ===========================================================================
 
 printf '## Commits\n\n'
 
-COMMIT_REPOS="$(
-  jq \
-    '.data.viewer.contributionsCollection.commitContributionsByRepository' \
-    <<<"$DATA"
+# Search finds commits in accessible private repositories even when the profile
+# only reports anonymous contributions. It only indexes default branches.
+SEARCH_COMMITS="$(
+  gh search commits \
+    --author "$LOGIN" \
+    --author-date "$DETAIL_RANGE" \
+    --limit 1000 \
+    --json sha,commit,repository,url
 )"
 
-commit_repos_count="$(jq 'length' <<<"$COMMIT_REPOS")"
-
-if (( commit_repos_count == 0 )); then
-
-  printf '_None._\n\n'
-
-else
-
-  while IFS=$'\t' read -r \
-    repo \
-    expected \
-    is_private \
-    default_branch \
-    gh_pages_branch
-  do
-
-    private_label=""
-
-    if [[ "$is_private" == "true" ]]; then
-      private_label=" [private]"
-    fi
-
-    printf '### %s — %s commit(s)%s\n\n' \
-      "$repo" \
-      "$expected" \
-      "$private_label"
-
-    tmp="$(mktemp)"
-
-    branches=()
-
-    if [[ -n "$default_branch" && "$default_branch" != "null" ]]; then
-      branches+=("$default_branch")
-    fi
-
-    if [[
-      -n "$gh_pages_branch" &&
-      "$gh_pages_branch" != "null" &&
-      "$gh_pages_branch" != "$default_branch"
-    ]]; then
-      branches+=("$gh_pages_branch")
-    fi
-
-    # -----------------------------------------------------------------------
-    # Resolve commits using the local contribution day's UTC boundaries.
-    #
-    # Example in Europe/Paris during summer:
-    #
-    #   DAY=2026-08-20
-    #
-    # becomes:
-    #
-    #   since = 2026-08-19T22:00:00Z
-    #   until = 2026-08-20T22:00:00Z
-    #
-    # This correctly catches a Git commit authored at:
-    #
-    #   2026-08-20 00:04:32 +0200
-    #
-    # which REST exposes as:
-    #
-    #   2026-08-19T22:04:32Z
-    # -----------------------------------------------------------------------
-
-    for branch in "${branches[@]}"; do
-
-      if ! gh api \
-        --paginate \
-        -X GET \
-        "repos/$repo/commits" \
-        -f sha="$branch" \
-        -f author="$LOGIN" \
-        -f since="$DETAIL_FROM" \
-        -f until="$DETAIL_TO" \
-        -F per_page=100 \
-      | jq -c '
-          .[]
-          | {
-              sha,
-              url: .html_url,
-              date: .commit.author.date,
-              title: (.commit.message | split("\n")[0])
-            }
-        ' >>"$tmp"
-      then
-        echo \
-          "Warning: failed to resolve commits for $repo on branch $branch" \
-          >&2
-      fi
-
-    done
-
-    RESOLVED="$(
-      jq -s '
-        unique_by(.sha)
-        | sort_by(.date)
-      ' "$tmp"
-    )"
-
-    rm -f "$tmp"
-
-    found="$(jq 'length' <<<"$RESOLVED")"
-
-    if (( found == 0 )); then
-
-      printf -- \
-        '- GitHub counts %s contribution commit(s), but commit details were not resolved.\n' \
-        "$expected"
-
-    else
-
-      jq -r '
+# Keep resolving the default and gh-pages branches of repositories identified
+# by the profile, including commits that search has not indexed.
+PROFILE_COMMITS="$(
+  while IFS=$'\t' read -r repo is_private branch; do
+    if ! gh api \
+      --paginate \
+      -X GET \
+      "repos/$repo/commits" \
+      -f sha="$branch" \
+      -f author="$LOGIN" \
+      -f since="$DETAIL_FROM" \
+      -f until="$DETAIL_LAST" \
+      -F per_page=100 \
+    | jq -c \
+        --arg repo "$repo" --argjson private "$is_private" \
+        --arg from "$DETAIL_FROM" --arg to "$DETAIL_TO" '
         .[]
-        | "- `\(.sha[0:7])` \(.title) — \(.url)"
-      ' <<<"$RESOLVED"
-
+        | select(.commit.author.date >= $from and .commit.author.date < $to)
+        | {
+            sha, commit, url: .html_url,
+            repository: {fullName: $repo, isPrivate: $private}
+          }
+      '
+    then
+      printf 'Warning: failed to resolve commits for %s on branch %s\n' \
+        "$repo" "$branch" >&2
     fi
-
-    if (( found != expected )); then
-      printf '\n> Note: profile count = %s, detailed commits found = %s.\n' \
-        "$expected" \
-        "$found"
-    fi
-
-    printf '\n'
-
   done < <(
     jq -r '
       .data.viewer.contributionsCollection.commitContributionsByRepository[]
-      | [
-          .repository.nameWithOwner,
-          ([.contributions.nodes[].commitCount] | add // 0),
-          .repository.isPrivate,
-          (.repository.defaultBranchRef.name // ""),
-          (.repository.ghPages.name // "")
-        ]
+      | .repository as $repo
+      | [$repo.defaultBranchRef.name, $repo.ghPages.name] | unique[]
+      | select(. != null)
+      | [$repo.nameWithOwner, $repo.isPrivate, .]
       | @tsv
     ' <<<"$DATA"
   )
+)"
 
+COMMITS="$(
+  jq -s '.[0] + .[1:] | unique_by([.repository.fullName, .sha])' \
+    <<<"$SEARCH_COMMITS"$'\n'"$PROFILE_COMMITS"
+)"
+COMMIT_COUNT="$(jq 'length' <<<"$COMMITS")"
+
+if (( COMMIT_COUNT == 0 )); then
+  printf '_None._\n\n'
+else
+  jq -r '
+    def author_time:
+      .commit.author.date
+      | capture("^(?<time>.{19})(?:Z|(?<sign>[+-])(?<hour>[0-9]{2}):(?<minute>[0-9]{2}))$")
+      | ((.time + "Z") | fromdateiso8601) -
+        (((.hour // "0" | tonumber) * 60 + (.minute // "0" | tonumber)) * 60
+         * (if .sign == "-" then -1 else 1 end));
+
+    group_by(.repository.fullName)[]
+    | (.[0].repository | if .isPrivate then " [private]" else "" end) as $private_label
+    | "### \(.[0].repository.fullName) — \(length) commit(s)\($private_label)\n",
+      (sort_by(author_time)[]
+       | "- `\(.sha[0:7])` \(.commit.message | split("\n")[0]) — \(.url)"),
+      ""
+  ' <<<"$COMMITS"
 fi
 
 # ===========================================================================
@@ -379,7 +284,7 @@ printf '## Pull requests created\n\n'
 PR_CREATED="$(
   gh search prs \
     --author "$LOGIN" \
-    --created "$CREATED_RANGE" \
+    --created "$DETAIL_RANGE" \
     --sort created \
     --order asc \
     --limit 1000 \
@@ -468,7 +373,7 @@ printf '## Issues created\n\n'
 ISSUES_CREATED="$(
   gh search issues \
     --author "$LOGIN" \
-    --created "$CREATED_RANGE" \
+    --created "$DETAIL_RANGE" \
     --sort created \
     --order asc \
     --limit 1000 \
@@ -580,12 +485,7 @@ fi
 
 printf '## Summary\n\n'
 
-printf -- '- Commits: %s\n' \
-  "$(
-    jq -r \
-      '.data.viewer.contributionsCollection.totalCommitContributions' \
-      <<<"$DATA"
-  )"
+printf -- '- Commits: %s\n' "$COMMIT_COUNT"
 
 printf -- '- PRs created: %s\n' \
   "$(jq 'length' <<<"$PR_CREATED")"
